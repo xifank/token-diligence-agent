@@ -141,6 +141,143 @@ def is_mint_address(s: str) -> bool:
     return 32 <= len(s) <= 44 and all(c in _B58 for c in s) and not s.islower()
 
 
+def gt_liquidity(mint: str):
+    """Total reserve across the token's top GeckoTerminal pools.
+
+    Returns (total_usd, n_pools) or None when GeckoTerminal is unreachable.
+    """
+    try:
+        pools = http_get_json(f"{GT_BASE}/networks/solana/tokens/{mint}/pools?page=1", retries=2)
+    except Exception:
+        return None
+    rows = pools.get("data") or []
+    total = 0.0
+    for p in rows:
+        try:
+            total += float((p.get("attributes") or {}).get("reserve_in_usd") or 0)
+        except (TypeError, ValueError):
+            pass
+    return total, len(rows)
+
+
+def liquidity_lines(mint: str, mcap, flags: list[str], fetched: str) -> list[str]:
+    """DEX liquidity lines + shallow-liquidity and liquidity/mcap risk flags."""
+    got = gt_liquidity(mint)
+    if got is None:
+        return ["- DEX liquidity: GeckoTerminal rate-limited this run (not shown)."]
+    total_liq, n = got
+    lines = [f"- DEX liquidity (top {n} pools): {fmt_usd(total_liq, 0)} "
+             f"(GeckoTerminal token pools, {fetched})"]
+    if total_liq < 50_000:
+        flags.append(f"Shallow DEX liquidity (${total_liq:,.0f} across top pools) — high slippage / exit risk.")
+    if mcap:
+        ratio = total_liq / mcap * 100
+        lines.append(f"- Liquidity / market cap: {ratio:.2f}% (computed from GeckoTerminal "
+                     f"liquidity and CoinGecko market cap, {fetched})")
+        if ratio < 1:
+            flags.append(f"DEX liquidity is only {ratio:.2f}% of market cap — thin exit liquidity relative to valuation.")
+    return lines
+
+
+def section_peers(coin: dict, flags: list[str]) -> list[str]:
+    """Compare the token with the top of its primary CoinGecko category."""
+    lines = ["## Peer comparison"]
+    fetched = now_iso()
+    cats = [c for c in (coin.get("categories") or []) if c]
+    if not cats:
+        lines.append(f"- No CoinGecko category on file for this token ({fetched}); peer set unavailable.")
+        return lines
+    try:
+        cmap = {c["name"]: c["category_id"] for c in cg_get("/coins/categories/list")}
+    except Exception:
+        cmap = {}
+    slug = cmap.get(cats[0])
+    if not slug:
+        lines.append(f"- Category '{cats[0]}' could not be mapped to a CoinGecko category id ({fetched}).")
+        return lines
+    try:
+        markets = cg_get(f"/coins/markets?vs_currency=usd&category={slug}&order=market_cap_desc"
+                         f"&per_page=10&page=1&sparkline=false&price_change_percentage=7d")
+    except Exception:
+        lines.append(f"- Peer data rate-limited this run (CoinGecko /coins/markets?category={slug}, {fetched}).")
+        return lines
+
+    def row(r, bold=False):
+        mc = r.get("market_cap") or 0
+        vol = r.get("total_volume") or 0
+        turn = f"{vol / mc:.2f}x" if mc else "n/a"
+        nm = f"{r.get('name')} ({(r.get('symbol') or '').upper()})"
+        if bold:
+            nm = f"**{nm}**"
+        chg = r.get("price_change_percentage_7d_in_currency")
+        chg_s = f"{chg:+.1f}%" if chg is not None else "n/a"
+        return f"| {nm} | {fmt_usd(mc, 0)} | {fmt_usd(vol, 0)} | {turn} | {chg_s} |"
+
+    tid = coin.get("id")
+    lines.append(f"Primary category: **{cats[0]}** — this token vs the category's top by market cap "
+                 f"(CoinGecko /coins/markets?category={slug}, {fetched}):")
+    lines.append("")
+    lines.append("| Token | Market cap | 24h volume | Vol/MCap | 7d change |")
+    lines.append("|---|---|---|---|---|")
+    shown = 0
+    in_top = False
+    for r in markets:
+        if r.get("id") == tid:
+            lines.append(row(r, bold=True))
+            in_top = True
+            shown += 1
+        elif shown < 6:
+            lines.append(row(r))
+            shown += 1
+    if not in_top:
+        md = coin.get("market_data") or {}
+        mc = (md.get("market_cap") or {}).get("usd")
+        lines.append(f"- This token itself is **outside the category top 10** by market cap "
+                     f"(its market cap: {fmt_usd(mc, 0)}, CoinGecko, {fetched}).")
+    return lines
+
+
+def _ordinal(n: float) -> str:
+    n = int(n)
+    suf = "th" if 10 <= n % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suf}"
+
+
+def section_volatility(coin_id: str, flags: list[str]) -> list[str]:
+    """Realized-volatility percentile from 90 days of CoinGecko price history."""
+    import math
+    import statistics
+
+    lines = ["## Volatility check"]
+    fetched = now_iso()
+    try:
+        chart = cg_get(f"/coins/{coin_id}/market_chart?vs_currency=usd&days=90")
+        raw = chart.get("prices") or []
+    except Exception:
+        lines.append(f"- Volatility: CoinGecko market_chart unavailable/rate-limited this run ({fetched}).")
+        return lines
+    by_day: dict[int, float] = {}
+    for ts, price in raw:
+        if price:
+            by_day[int(ts // 86_400_000)] = float(price)  # last sample of each UTC day
+    prices = [by_day[d] for d in sorted(by_day)]
+    if len(prices) < 30:
+        lines.append(f"- Volatility: only {len(prices)} days of price history on CoinGecko "
+                     f"({fetched}) — too short for a 90d volatility percentile.")
+        return lines
+    rets = [math.log(prices[i] / prices[i - 1]) for i in range(1, len(prices)) if prices[i - 1] > 0]
+    vols = [statistics.pstdev(rets[i - 7:i]) * 100 for i in range(7, len(rets) + 1)]
+    cur = vols[-1]
+    pct = sum(1 for v in vols if v <= cur) / len(vols) * 100
+    med = statistics.median(vols)
+    lines.append(f"- 7d realized volatility (stdev of daily log returns): **{cur:.2f}%/day** — "
+                 f"the **{_ordinal(pct)} percentile** of all 7d windows over the last {len(prices)} days "
+                 f"(median {med:.2f}%/day; computed from CoinGecko /coins/{coin_id}/market_chart, {fetched})")
+    if pct >= 90:
+        flags.append(f"Volatility spike: current 7d realized volatility is at the {_ordinal(pct)} percentile of the last ~90 days.")
+    return lines
+
+
 # ------------------------------------------------------------------- sections
 
 def fmt_usd(x, digits=4):
@@ -196,9 +333,16 @@ def section_coin_id(coin_id: str) -> tuple[str, list[str]]:
     cats = [c for c in (coin.get("categories") or []) if c][:5]
     if cats:
         lines.append(f"- Categories: {', '.join(cats)} (CoinGecko, {fetched})")
+    lines.append("")
+    lines.extend(section_peers(coin, flags))
+    lines.append("")
+    lines.extend(section_volatility(coin_id, flags))
     platforms = coin.get("platforms") or {}
     sol_mint = platforms.get("solana")
     if sol_mint:
+        lines.append("")
+        lines.append("## DEX liquidity (Solana)")
+        lines.extend(liquidity_lines(sol_mint, md.get("market_cap", {}).get("usd"), flags, fetched))
         lines.append("")
         lines.extend(section_onchain(sol_mint, flags, header="## On-chain checks (Solana)"))
     return "\n".join(lines), flags
@@ -307,24 +451,17 @@ def section_mint(mint: str) -> tuple[str, list[str]]:
     if not cg and gt_attrs:
         lines.append(f"- Not listed as a tracked coin on CoinGecko (checked /coins/solana/contract, {fetched}) "
                      "— typical for very long-tail tokens.")
-    # DEX liquidity via GeckoTerminal pools (best effort)
-    try:
-        pools = http_get_json(f"{GT_BASE}/networks/solana/tokens/{mint}/pools?page=1", retries=2)
-        pool_rows = pools.get("data") or []
-        total_liq = 0.0
-        for p in pool_rows:
-            pa = p.get("attributes") or {}
-            try:
-                total_liq += float(pa.get("reserve_in_usd") or 0)
-            except (TypeError, ValueError):
-                pass
-        if pool_rows:
-            lines.append(f"- DEX liquidity (top {len(pool_rows)} pools): {fmt_usd(total_liq, 0)} "
-                         f"(GeckoTerminal token pools, {fetched})")
-            if total_liq < 50_000:
-                flags.append(f"Shallow DEX liquidity (${total_liq:,.0f} across top pools) — high slippage / exit risk.")
-    except Exception:
-        lines.append("- DEX liquidity: GeckoTerminal rate-limited this run (not shown).")
+    # DEX liquidity via GeckoTerminal pools (best effort) + liquidity/mcap ratio
+    mcap = None
+    if cg:
+        mcap = (cg.get("market_data") or {}).get("market_cap", {}).get("usd")
+    lines.extend(liquidity_lines(mint, mcap, flags, fetched))
+    if cg:
+        lines.append("")
+        lines.extend(section_peers(cg, flags))
+        if cg.get("id"):
+            lines.append("")
+            lines.extend(section_volatility(cg["id"], flags))
     lines.append("")
     lines.extend(section_onchain(mint, flags))
     return "\n".join(lines), flags
