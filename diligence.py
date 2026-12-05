@@ -33,6 +33,8 @@ from datetime import datetime, timezone
 
 CG_BASE = os.environ.get("COINGECKO_API_BASE", "https://api.coingecko.com/api/v3")
 CG_KEY = os.environ.get("COINGECKO_API_KEY", "")
+CG_BASE_EXPLICIT = "COINGECKO_API_BASE" in os.environ
+CG_ROUTE = None  # cached (base, header-name) once a route answers
 GT_BASE = "https://api.geckoterminal.com/api/v2"
 RPC_URL = os.environ.get("SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com")
 
@@ -69,11 +71,45 @@ def http_get_json(url: str, headers: dict | None = None, retries: int = 4):
     raise last_err  # pragma: no cover
 
 
+def _cg_routes():
+    """(base, header-name) candidates for this key, in try order.
+
+    Analyst/Pro keys only work on pro-api.coingecko.com with
+    x-cg-pro-api-key; Demo keys only work on the public host with
+    x-cg-demo-api-key — and CoinGecko issues both in the same format,
+    so the key alone cannot tell them apart. When the host is pinned
+    via COINGECKO_API_BASE there is exactly one route; otherwise try
+    the pro route first and fall back to the public route on 401/403.
+    """
+    if not CG_KEY:
+        return [(CG_BASE, None)]
+    if CG_BASE_EXPLICIT:
+        header = "x-cg-pro-api-key" if "pro-api.coingecko.com" in CG_BASE else "x-cg-demo-api-key"
+        return [(CG_BASE, header)]
+    return [
+        ("https://pro-api.coingecko.com/api/v3", "x-cg-pro-api-key"),
+        ("https://api.coingecko.com/api/v3", "x-cg-demo-api-key"),
+    ]
+
+
 def cg_get(path: str):
-    headers = {}
-    if CG_KEY:
-        headers["x-cg-demo-api-key"] = CG_KEY
-    return http_get_json(CG_BASE + path, headers=headers)
+    global CG_ROUTE
+    routes = [CG_ROUTE] if CG_ROUTE else _cg_routes()
+    last_err = None
+    for base, header in routes:
+        headers = {header: CG_KEY} if header else {}
+        try:
+            result = http_get_json(base + path, headers=headers)
+        except urllib.error.HTTPError as e:
+            # Wrong key type for this host (e.g. an Analyst key sent as a
+            # demo key): try the other route instead of failing outright.
+            if e.code in (401, 403) and CG_ROUTE is None and len(routes) > 1:
+                last_err = e
+                continue
+            raise
+        CG_ROUTE = (base, header)
+        return result
+    raise last_err  # pragma: no cover
 
 
 def rpc(method: str, params: list, retries: int = 4):
