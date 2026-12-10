@@ -107,6 +107,13 @@ def cg_get(path: str):
                 last_err = e
                 continue
             raise
+        except urllib.error.URLError as e:
+            # Pro host unreachable from this network (e.g. egress proxy
+            # refuses the tunnel): fall back to the public host the same way.
+            if CG_ROUTE is None and len(routes) > 1:
+                last_err = e
+                continue
+            raise
         CG_ROUTE = (base, header)
         return result
     raise last_err  # pragma: no cover
@@ -387,7 +394,16 @@ def section_coin_id(coin_id: str) -> tuple[str, list[str]]:
 def section_onchain(mint: str, flags: list[str], header: str = "## On-chain checks (Solana)") -> list[str]:
     lines = [header]
     fetched = now_iso()
-    acct = rpc("getAccountInfo", [mint, {"encoding": "base64"}])
+    try:
+        acct = rpc("getAccountInfo", [mint, {"encoding": "base64"}])
+    except Exception as e:
+        # RPC unreachable (proxy refusal, outage, ...) — report it in the
+        # memo instead of failing the whole run, like every other source.
+        lines.append(f"- On-chain checks unavailable this run: Solana public RPC could not be "
+                     f"reached from this network ({e}, {fetched}) — mint/freeze authority and "
+                     f"holder concentration were not verified.")
+        flags.append("On-chain checks unavailable this run (Solana RPC unreachable) — re-run for mint/freeze authority and holder concentration.")
+        return lines
     value = (acct or {}).get("value")
     if not value:
         lines.append(f"- Mint account not found on Solana mainnet (RPC getAccountInfo, {fetched}).")
